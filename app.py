@@ -29,15 +29,35 @@ EXTRA_GAMES: List[List[int]] = [
 ]
 
 # --- Fontes de dados ---
-# A primeira fonte (1) é um espelho JSON estático no GitHub, atualizado por CRON.
-# Ela NÃO bloqueia por IP, então funciona no Streamlit Cloud.
-# As demais são tentadas em seguida (funcionam bem rodando localmente no Brasil).
-FONTES: List[Tuple[str, str]] = [
-    ("github_json", "https://raw.githubusercontent.com/maickon/free-apiloterias/refs/heads/master/database/lotofacil"),
-    ("caixa_servicebus", "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil"),
-    ("caixa_cache", "https://www.caixa.gov.br/loterias/_cache/webapi/lotofacil"),
-    ("guid_api", "https://api.guidi.dev.br/loteria/lotofacil"),
+# Ordem de tentativa. As duas primeiras são oficiais e só respondem a IPs
+# do Brasil. A terceira e a quarta funcionam de qualquer país.
+FONTES: List[Tuple[str, str, str]] = [
+    (
+        "caixa_servicebus",
+        "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil",
+        "Caixa oficial",
+    ),
+    (
+        "guid_api",
+        "https://api.guidi.dev.br/loteria/lotofacil",
+        "API guidi (só IP Brasil)",
+    ),
+    (
+        "moleniuk",
+        "https://api-loterias.moleniuk.com/api/lotofacil",
+        "API alternativa moleniuk",
+    ),
+    (
+        "github_json",
+        "https://raw.githubusercontent.com/maickon/free-apiloterias/refs/heads/master/database/lotofacil",
+        "Espelho JSON no GitHub",
+    ),
 ]
+
+ESPELHO_BASE = (
+    "https://raw.githubusercontent.com/maickon/free-apiloterias/"
+    "refs/heads/master/database/lotofacil"
+)
 
 VALOR_JOGO_EXTRA = 3.50
 QTD_JOGOS_EXTRAS_DIA = 3
@@ -429,9 +449,8 @@ def _to_int_list(val: Any) -> List[int]:
 
 def _extrair_premios(data: Dict[str, Any]) -> Dict[int, float]:
     """
-    Converte as estruturas de premiação conhecidas para {acertos: valor}:
-      - Padrão Caixa:  [{"faixa": 1, "valorPremio": 1234.56}, ...]
-      - Alternativa:   [{"acertos": 15, "premio": 1234.56}, ...]
+    Converte as estruturas de premiação conhecidas para {acertos: valor}.
+    Campos de valor aceitos: valorPremio, valor, premio, valor_premio.
     """
     premios: Dict[int, float] = {}
     rateios = (
@@ -466,6 +485,8 @@ def _extrair_premios(data: Dict[str, Any]) -> Dict[int, float]:
 
         valor = item.get("valorPremio")
         if valor is None:
+            valor = item.get("valor")
+        if valor is None:
             valor = item.get("premio")
         if valor is None:
             valor = item.get("valor_premio", 0)
@@ -476,6 +497,10 @@ def _extrair_premios(data: Dict[str, Any]) -> Dict[int, float]:
 
 
 def _normalizar_registro(data: Any) -> Dict[str, Any]:
+    """
+    Formato único usado pelo app:
+      {"numero", "data", "dezenas", "premios", "fonte"}
+    """
     if isinstance(data, list):
         if not data:
             raise RuntimeError("Resposta da API veio vazia.")
@@ -484,17 +509,20 @@ def _normalizar_registro(data: Any) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise RuntimeError("Resposta da API não é um objeto JSON válido.")
 
+    if data.get("error"):
+        raise RuntimeError(str(data.get("message") or data.get("error")))
+
     dezenas = (
         _to_int_list(data.get("dezenasSorteadasOrdemSorteio"))
         or _to_int_list(data.get("listaDezenas"))
-        or _to_int_list(data.get("dezenasSorteadas"))
         or _to_int_list(data.get("dezenas"))
+        or _to_int_list(data.get("dezenasSorteadas"))
     )
 
     numero_bruto = (
         data.get("numero")
-        or data.get("numeroConcurso")
         or data.get("concurso")
+        or data.get("numeroConcurso")
     )
     try:
         numero = int(numero_bruto) if numero_bruto is not None else None
@@ -513,6 +541,7 @@ def _normalizar_registro(data: Any) -> Dict[str, Any]:
         "data": str(data_txt).strip(),
         "dezenas": sorted(dezenas),
         "premios": _extrair_premios(data),
+        "fonte": data.get("_fonte", ""),
     }
 
 
@@ -551,20 +580,19 @@ def parse_data_concurso(registro: Dict[str, Any]) -> date:
 # --- Busca de resultados ---
 def _url_fonte(fonte_id: str, base: str, concurso: Optional[int]) -> str:
     if fonte_id == "github_json":
-        alvo = str(concurso) if concurso else "_ultimo"
-        return f"{base}/{alvo}.json"
+        return f"{base}/{concurso if concurso else '_ultimo'}.json"
     if fonte_id == "guid_api":
         return f"{base}/{concurso if concurso else 'ultimo'}"
-    if concurso is None:
-        return base
-    return f"{base}/{concurso}"
+    if fonte_id == "moleniuk":
+        return f"{base}/{concurso if concurso else 'latest'}"
+    return base if concurso is None else f"{base}/{concurso}"
 
 
 @st.cache_data(ttl=600)
 def _buscar_remoto(concurso: Optional[int]) -> Dict[str, Any]:
     erros: List[str] = []
 
-    for fonte_id, base in FONTES:
+    for fonte_id, base, rotulo in FONTES:
         url = _url_fonte(fonte_id, base, concurso)
         try:
             r = requests.get(url, headers=_headers(), timeout=TIMEOUT_SEGUNDOS)
@@ -575,25 +603,35 @@ def _buscar_remoto(concurso: Optional[int]) -> Dict[str, Any]:
                 raise RuntimeError("404 (concurso não encontrado nesta fonte)")
             r.raise_for_status()
 
-            registro = _normalizar_registro(r.json())
+            bruto = r.json()
+            if isinstance(bruto, dict) and bruto.get("error"):
+                raise RuntimeError(str(bruto.get("message") or bruto.get("error")))
+
+            registro = _normalizar_registro(bruto)
             _validar_registro(registro, concurso)
+            registro["fonte"] = rotulo
             return registro
 
         except Exception as e:
-            erros.append(f"{fonte_id} -> {e}")
+            erros.append(f"{rotulo}: {e}")
             continue
 
     detalhes = " | ".join(erros) if erros else "nenhuma fonte configurada"
-    raise RuntimeError(
-        "Nenhuma fonte de resultados respondeu. Detalhe por fonte: " + detalhes
-    )
+    raise RuntimeError("Nenhuma fonte de resultados respondeu. " + detalhes)
+
+
+def _max_concurso_espelho() -> Optional[int]:
+    """Até qual concurso o espelho JSON chega. Ajuda a explicar atrasos."""
+    try:
+        r = requests.get(f"{ESPELHO_BASE}/_ultimo.json", timeout=TIMEOUT_SEGUNDOS)
+        r.raise_for_status()
+        registro = _normalizar_registro(r.json())
+        return registro.get("numero")
+    except Exception:
+        return None
 
 
 def buscar_resultado(concurso: Optional[int], forcar_atualizacao: bool = False) -> Dict[str, Any]:
-    """
-    concurso=None busca o último resultado.
-    forcar_atualizacao=True ignora o cache.
-    """
     if forcar_atualizacao:
         _buscar_remoto.clear()
     return _buscar_remoto(concurso)
@@ -693,6 +731,8 @@ def render_conferencia(
     with st.container(border=True):
         st.subheader(f"Concurso {numero_txt}")
         st.caption(f"Data: {data_txt}")
+        if registro.get("fonte"):
+            st.caption(f"Fonte: {registro['fonte']}")
         st.write("**Dezenas sorteadas:**")
         render_chips(sorteadas, variant="default")
 
@@ -727,8 +767,7 @@ def render_conferencia(
 
 def extrair_dezenas_de_texto(texto: str) -> List[int]:
     """
-    Aceita tanto "01 02 03 ..." quanto o texto completo copiado do site da Caixa.
-    Extrai os números de 1 a 25, sem repetir.
+    Aceita "01 02 03 ..." ou o texto completo copiado de um site de resultados.
     """
     if not texto or not texto.strip():
         raise RuntimeError("Cole as 15 dezenas sorteadas.")
@@ -945,16 +984,21 @@ with st.container(border=True):
             try:
                 concurso_num = None if use_ultimo else int(concurso)
                 registro = buscar_resultado(concurso_num, forcar_atualizacao=forcar)
-                st.session_state["ultimo_registro"] = registro
                 render_conferencia(registro, usar_extras)
             except Exception as e:
                 st.error(f"Erro: {e}")
+                max_esp = _max_concurso_espelho()
+                if max_esp:
+                    st.warning(
+                        f"A fonte alternativa (espelho JSON) está no **concurso {max_esp}**. "
+                        "Se você pediu um concurso maior que esse, ela ainda não recebeu "
+                        "o resultado."
+                    )
                 st.info(
-                    "Se todas as fontes falharem, use o **modo manual** abaixo: "
+                    "Para conferir agora, use o **modo manual** abaixo: "
                     "cole as 15 dezenas e clique em conferir."
                 )
 
-    # --- MODO MANUAL: pronto para usar, sem configuração ---
     with st.expander("✍️ Modo manual (sem internet)", expanded=False):
         st.caption(
             "Os jogos abaixo já estão carregados. Cole as 15 dezenas sorteadas "
@@ -974,7 +1018,7 @@ with st.container(border=True):
         texto_dezenas = st.text_area(
             "Dezenas sorteadas",
             value=st.session_state.get("manual_dezenas_prefill", ""),
-            placeholder="01 03 04 05 07 08 09 10 12 14 15 18 19 21 24",
+            placeholder="03 04 05 08 10 12 13 14 16 17 18 21 22 23 25",
             height=90,
             key="manual_dezenas",
         )
@@ -1010,6 +1054,7 @@ with st.container(border=True):
                         14: float(p14),
                         15: float(p15),
                     },
+                    "fonte": "Modo manual",
                 }
                 _validar_registro(registro_manual, None)
                 st.session_state["manual_dezenas_prefill"] = texto_dezenas
