@@ -3,13 +3,14 @@ import requests
 from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime, date
 import base64
+import os
 import random
 
 # --- Configuração da Página ---
 st.set_page_config(page_title="Lotofácil 2026", layout="centered")
+
 st.write("Desenvolvido por Lucas Nascentes")
 
-# Cálculo do primeiro dia do mês atual
 PRIMEIRO_DIA_MES = date.today().replace(day=1)
 
 # --- Jogos ---
@@ -26,15 +27,22 @@ EXTRA_GAMES: List[List[int]] = [
     [3, 4, 7, 8, 9, 11, 12, 13, 14, 17, 18, 19, 22, 23, 24],
 ]
 
-BASE_URLS: List[str] = [
-    "https://loteriascaixa-api.herokuapp.com/api/lotofacil",  # API alternativa (sem bloqueio 403)
-    "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil",
-    "https://www.caixa.gov.br/loterias/_cache/webapi/lotofacil",
+# --- Fontes de dados (tentadas nesta ordem) ---
+# A antiga "loteriascaixa-api.herokuapp.com" saiu do ar (fim dos planos
+# gratuitos do Heroku) e por isso foi removida.
+FONTES: List[Tuple[str, str]] = [
+    ("caixa_servicebus", "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil"),
+    ("caixa_cache", "https://www.caixa.gov.br/loterias/_cache/webapi/lotofacil"),
+    ("guid_api", "https://api.guidi.dev.br/loteria/lotofacil"),
 ]
 
-# Custo dos extras (3 jogos x R$ 3,50)
 VALOR_JOGO_EXTRA = 3.50
 QTD_JOGOS_EXTRAS_DIA = 3
+
+# Limites de segurança para não travar o app em buscas longas
+LIMITE_CONCURSOS_BUSCA = 200
+MAX_FALHAS_SEGUIDAS = 5
+TIMEOUT_SEGUNDOS = 12
 
 
 # --- Visual (CSS) ---
@@ -42,7 +50,6 @@ def aplicar_tema_visual(modo: str):
     """
     modo: "Claro" ou "Escuro"
     """
-
     light_vars = """
       :root{
         --max: 980px;
@@ -53,33 +60,25 @@ def aplicar_tema_visual(modo: str):
         --space-5: 24px;
         --radius-1: 12px;
         --radius-2: 16px;
-
         --blue: #1F5AFF;
         --blue-border: rgba(31,90,255,0.16);
-
         --text: rgba(15,23,42,0.92);
         --muted: rgba(15,23,42,0.70);
-
         --card-bg: rgba(2, 6, 23, 0.02);
-
         --chip-bg: rgba(31,90,255,0.07);
         --chip-border: rgba(31,90,255,0.20);
-
         --chip-muted-bg: rgba(148,163,184,0.12);
         --chip-muted-border: rgba(148,163,184,0.35);
         --chip-muted-text: #334155;
-
         --chip-ok-bg: rgba(16,185,129,0.10);
         --chip-ok-border: rgba(16,185,129,0.25);
         --chip-ok-text: #059669;
-
         --header-grad-a: rgba(31,90,255,0.14);
         --header-grad-b: rgba(31,90,255,0.03);
         --header-splash: rgba(31,90,255,0.34);
         --header-caption: rgba(15, 23, 42, 0.62);
       }
     """
-
     dark_vars = """
       :root{
         --max: 980px;
@@ -90,26 +89,19 @@ def aplicar_tema_visual(modo: str):
         --space-5: 24px;
         --radius-1: 12px;
         --radius-2: 16px;
-
         --blue: #7AA2FF;
         --blue-border: rgba(122,162,255,0.22);
-
         --text: rgba(241,245,249,0.94);
         --muted: rgba(226,232,240,0.72);
-
         --card-bg: rgba(255,255,255,0.05);
-
         --chip-bg: rgba(122,162,255,0.12);
         --chip-border: rgba(122,162,255,0.30);
-
         --chip-muted-bg: rgba(148,163,184,0.10);
         --chip-muted-border: rgba(148,163,184,0.26);
         --chip-muted-text: rgba(241,245,249,0.86);
-
         --chip-ok-bg: rgba(16,185,129,0.18);
         --chip-ok-border: rgba(16,185,129,0.36);
         --chip-ok-text: rgba(167,243,208,0.96);
-
         --header-grad-a: rgba(122,162,255,0.18);
         --header-grad-b: rgba(122,162,255,0.04);
         --header-splash: rgba(122,162,255,0.40);
@@ -125,7 +117,7 @@ def aplicar_tema_visual(modo: str):
             color: var(--text) !important;
           }
         """
-    else:  # "Claro"
+    else:
         vars_css = light_vars
         force_page = """
           body, .stApp{
@@ -138,7 +130,6 @@ def aplicar_tema_visual(modo: str):
         f"""
         <style>
           {vars_css}
-
           .block-container{{
             padding-top: 1.1rem;
             padding-bottom: 2rem;
@@ -147,20 +138,15 @@ def aplicar_tema_visual(modo: str):
             flex-direction: column;
             align-items: center;
           }}
-
           {force_page}
-
-          /* Centralização GERAL */
           .stMarkdown, .stMarkdown p, .stMarkdown span, .stText, label, div, p, h1, h2, h3, h4, h5, h6 {{
             color: var(--text);
             text-align: center !important;
           }}
-
           .stCaption, .stCaption p {{
             color: var(--muted) !important;
             text-align: center !important;
           }}
-
           .stNumberInput label, .stDateInput label {{
              width: 100%;
           }}
@@ -170,8 +156,6 @@ def aplicar_tema_visual(modo: str):
               flex-direction: column;
               align-items: center;
           }}
-
-          /* HEADER */
           #lf-header{{
             position: relative;
             overflow: hidden;
@@ -211,8 +195,6 @@ def aplicar_tema_visual(modo: str):
             color: var(--header-caption);
             font-size: 0.92rem;
           }}
-
-          /* Botões */
           div.stButton > button{{
             border-radius: var(--radius-1);
             padding: 0.55rem 1rem;
@@ -222,8 +204,6 @@ def aplicar_tema_visual(modo: str):
             display: flex;
             justify-content: center;
           }}
-
-          /* Chips (Bolinhas) - AUMENTADAS */
           .chip-wrap{{
               display:flex;
               flex-wrap:wrap;
@@ -245,8 +225,6 @@ def aplicar_tema_visual(modo: str):
             color: var(--blue);
             box-shadow: 0 2px 4px rgba(0,0,0,0.05);
           }}
-
-          /* CORES DOS CHIPS */
           .chip--ok{{
             border:1px solid rgba(16,185,129,0.4);
             background: rgba(16,185,129,0.15);
@@ -255,7 +233,6 @@ def aplicar_tema_visual(modo: str):
           .stApp[data-theme="dark"] .chip--ok {{
              color: #6ee7b7;
           }}
-
           .chip--bad{{
             border:1px solid rgba(239, 68, 68, 0.4);
             background: rgba(239, 68, 68,0.15);
@@ -264,14 +241,11 @@ def aplicar_tema_visual(modo: str):
           .stApp[data-theme="dark"] .chip--bad {{
              color: #fca5a5;
           }}
-
           .chip--muted{{
             border:1px solid var(--chip-muted-border);
             background: var(--chip-muted-bg);
             color: var(--chip-muted-text);
           }}
-
-          /* CORES DOS CHIPS - COMBINADO (AMARELO) */
           .chip--combinado{{
             border:1px solid rgba(234, 179, 8, 0.4);
             background: rgba(234, 179, 8, 0.15);
@@ -280,8 +254,6 @@ def aplicar_tema_visual(modo: str):
           .stApp[data-theme="dark"] .chip--combinado {{
              color: #fde047;
           }}
-
-          /* CORES DOS CHIPS - MÉTODO 16/9 */
           .chip--metodo-mais{{
             border:1px solid rgba(59, 130, 246, 0.4);
             background: rgba(59, 130, 246, 0.15);
@@ -290,7 +262,6 @@ def aplicar_tema_visual(modo: str):
           .stApp[data-theme="dark"] .chip--metodo-mais {{
              color: #93c5fd;
           }}
-
           .chip--metodo-menos{{
             border:1px solid rgba(249, 115, 22, 0.4);
             background: rgba(249, 115, 22, 0.15);
@@ -299,8 +270,6 @@ def aplicar_tema_visual(modo: str):
           .stApp[data-theme="dark"] .chip--metodo-menos {{
              color: #fdba74;
           }}
-
-          /* Métricas */
           [data-testid="stMetric"]{{
             background: var(--card-bg);
             padding: var(--space-3);
@@ -318,7 +287,6 @@ def aplicar_tema_visual(modo: str):
              width: 100%;
              text-align: center;
           }}
-
           hr{{ margin: 1.5rem 0; opacity: 0.55; }}
         </style>
         """,
@@ -328,7 +296,6 @@ def aplicar_tema_visual(modo: str):
     st.markdown(
         """
         <style>
-          /* Centralizador para imagens status (certo/errado) */
           .status-wrap{
             width: 100%;
             display: flex;
@@ -338,6 +305,11 @@ def aplicar_tema_visual(modo: str):
           .status-img{
             width: 60px;
             height: auto;
+            display: block;
+          }
+          .status-emoji{
+            font-size: 34px;
+            line-height: 1;
             display: block;
           }
         </style>
@@ -352,6 +324,26 @@ def img_to_data_uri(path: str) -> str:
     ext = path.split(".")[-1].lower()
     mime = "image/png" if ext == "png" else "image/jpeg"
     return f"data:{mime};base64,{b64}"
+
+
+def render_status(ok: bool) -> str:
+    """
+    Usa certo.png / errado.png se existirem.
+    Se não existirem, devolve emoji em vez de quebrar o app.
+    """
+    arquivo = "certo.png" if ok else "errado.png"
+    if os.path.exists(arquivo):
+        try:
+            uri = img_to_data_uri(arquivo)
+            return (
+                f'<div class="status-wrap">'
+                f'<img class="status-img" src="{uri}" alt="status">'
+                f'</div>'
+            )
+        except Exception:
+            pass
+    emoji = "✅" if ok else "❌"
+    return f'<div class="status-wrap"><span class="status-emoji">{emoji}</span></div>'
 
 
 def render_chips(nums: List[int], variant: str = "default"):
@@ -389,21 +381,27 @@ def formatar_moeda_br(valor: float) -> str:
     cent = int(round(float(valor) * 100))
     sinal = "-" if cent < 0 else ""
     cent_abs = abs(cent)
-
     reais = cent_abs // 100
     centavos = cent_abs % 100
-
     reais_str = f"{reais:,}".replace(",", ".")
     return f"{sinal}R$ {reais_str},{centavos:02d}"
 
 
 def _to_float_brasil(valor: Any) -> float:
+    """
+    Aceita 1234.56, "1.234,56", "R$ 1.234,56" e "1650000.00".
+    Antes, string com ponto decimal era multiplicada por 100 por engano.
+    """
     try:
+        if isinstance(valor, bool):
+            return 0.0
         if isinstance(valor, (int, float)):
             return float(valor)
-        s = str(valor).strip()
-        s = s.replace("R$", "").strip()
-        s = s.replace(".", "").replace(",", ".")
+        s = str(valor).strip().replace("R$", "").replace(" ", "")
+        if not s:
+            return 0.0
+        if "," in s:
+            s = s.replace(".", "").replace(",", ".")
         return float(s)
     except Exception:
         return 0.0
@@ -428,120 +426,225 @@ def _is_json_response(resp: requests.Response) -> bool:
     return "json" in content_type
 
 
-def _normalizar_dados(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Adapta o formato da API alternativa para o formato usado pelo app."""
-    if "dezenas" in data and "listaDezenas" not in data:
-        data["listaDezenas"] = data["dezenas"]
-    if "premiacoes" in data and "listaRateioPremio" not in data:
-        data["listaRateioPremio"] = data["premiacoes"]
-    if "concurso" in data and "numero" not in data:
-        data["numero"] = data["concurso"]
-    return data
-
-
-@st.cache_data(ttl=3600)
-def buscar_resultado(concurso: Optional[int]) -> Dict[str, Any]:
-    last_error: Optional[Exception] = None
-
-    for base in BASE_URLS:
-        if concurso is None:
-            url = f"{base}/latest" if "loteriascaixa-api" in base else base
-        else:
-            url = f"{base}/{concurso}"
+def _to_int_list(val: Any) -> List[int]:
+    if not isinstance(val, list):
+        return []
+    out: List[int] = []
+    for x in val:
         try:
-            r = requests.get(url, headers=_headers(), timeout=20)
-            r.raise_for_status()
-
-            if not _is_json_response(r):
-                raise RuntimeError("A resposta não veio em JSON (content-type inesperado).")
-
-            data = _normalizar_dados(r.json())
-
-            if any(k in data for k in ("dezenasSorteadasOrdemSorteio", "listaDezenas", "dezenasSorteadas")):
-                return data
-
-            raise RuntimeError("JSON recebido, mas não encontrei campos esperados de dezenas.")
-        except Exception as e:
-            last_error = e
-            continue
-
-    raise RuntimeError(f"Não consegui consultar o resultado na Caixa. Detalhe: {last_error}")
+            out.append(int(str(x).strip()))
+        except Exception:
+            return []
+    return out
 
 
-def extrair_dezenas_sorteadas(data: Dict[str, Any]) -> List[int]:
-    dezenas = (
-        data.get("dezenasSorteadasOrdemSorteio")
-        or data.get("listaDezenas")
-        or data.get("dezenasSorteadas")
+def _extrair_premios(data: Dict[str, Any]) -> Dict[int, float]:
+    """
+    Converte as duas estruturas de premiação conhecidas para {acertos: valor}:
+      - Caixa:       [{"faixa": 1, "valorPremio": 1234.56}, ...]
+      - Alternativa: [{"acertos": 15, "premio": 1234.56}, ...]
+    """
+    premios: Dict[int, float] = {}
+    rateios = (
+        data.get("listaRateioPremio")
+        or data.get("premiacoes")
+        or data.get("premios")
+        or []
     )
-
-    if not dezenas or not isinstance(dezenas, list):
-        raise RuntimeError("Não encontrei as dezenas sorteadas no retorno da Caixa.")
-
-    dezenas_int = [int(x) for x in dezenas]
-
-    if len(dezenas_int) != 15:
-        raise RuntimeError(f"Esperado 15 dezenas sorteadas, veio {len(dezenas_int)}.")
-
-    if len(set(dezenas_int)) != 15:
-        raise RuntimeError("As dezenas sorteadas não são únicas (duplicadas).")
-
-    if any(d < 1 or d > 25 for d in dezenas_int):
-        raise RuntimeError("Há dezenas sorteadas fora do intervalo 1..25.")
-
-    return sorted(dezenas_int)
-
-
-def calcular_premio_por_acertos(data: Dict[str, Any], acertos: int) -> float:
-    if acertos < 11 or acertos > 15:
-        return 0.0
-
-    faixa_esperada = 16 - acertos
-    rateios = data.get("listaRateioPremio") or []
+    if isinstance(rateios, dict):
+        rateios = [rateios]
     if not isinstance(rateios, list):
-        return 0.0
+        return premios
 
     for item in rateios:
         if not isinstance(item, dict):
             continue
-        if item.get("faixa") == faixa_esperada:
-            return _to_float_brasil(item.get("valorPremio", 0))
 
-    return 0.0
+        acertos = item.get("acertos")
+        faixa = item.get("faixa")
+
+        if acertos is None and faixa is not None:
+            try:
+                acertos = 16 - int(faixa)
+            except Exception:
+                acertos = None
+        if acertos is None:
+            continue
+        try:
+            acertos = int(acertos)
+        except Exception:
+            continue
+
+        valor = item.get("valorPremio")
+        if valor is None:
+            valor = item.get("premio")
+        if valor is None:
+            valor = item.get("valor_premio", 0)
+
+        premios[acertos] = _to_float_brasil(valor)
+
+    return premios
 
 
-def parse_data_concurso(data: Dict[str, Any]) -> date:
-    s = (data.get("dataApuracao") or data.get("data") or "").strip()
+def _normalizar_registro(data: Any) -> Dict[str, Any]:
+    """
+    Formato único usado pelo app:
+      {"numero": int|None, "data": str, "dezenas": [15 ints], "premios": {acertos: valor}}
+    """
+    if isinstance(data, list):
+        if not data:
+            raise RuntimeError("Resposta da API veio vazia.")
+        data = data[0]
+
+    if not isinstance(data, dict):
+        raise RuntimeError("Resposta da API não é um objeto JSON válido.")
+
+    dezenas = (
+        _to_int_list(data.get("dezenasSorteadasOrdemSorteio"))
+        or _to_int_list(data.get("listaDezenas"))
+        or _to_int_list(data.get("dezenasSorteadas"))
+        or _to_int_list(data.get("dezenas"))
+    )
+
+    numero_bruto = (
+        data.get("numero")
+        or data.get("numeroConcurso")
+        or data.get("concurso")
+    )
+    try:
+        numero = int(numero_bruto) if numero_bruto is not None else None
+    except Exception:
+        numero = None
+
+    data_txt = (
+        data.get("dataApuracao")
+        or data.get("data")
+        or data.get("dataSorteio")
+        or ""
+    )
+
+    return {
+        "numero": numero,
+        "data": str(data_txt).strip(),
+        "dezenas": sorted(dezenas),
+        "premios": _extrair_premios(data),
+    }
+
+
+def _validar_registro(registro: Dict[str, Any], concurso_pedido: Optional[int]) -> None:
+    dezenas = registro.get("dezenas") or []
+
+    if len(dezenas) != 15:
+        raise RuntimeError(f"Esperava 15 dezenas sorteadas, vieram {len(dezenas)}.")
+    if len(set(dezenas)) != 15:
+        raise RuntimeError("As dezenas sorteadas vêm duplicadas.")
+    if any(d < 1 or d > 25 for d in dezenas):
+        raise RuntimeError("Há dezenas fora do intervalo 1..25.")
+
+    if concurso_pedido is not None:
+        numero = registro.get("numero")
+        if numero is not None and int(numero) != int(concurso_pedido):
+            raise RuntimeError(
+                f"a fonte retornou o concurso {numero} em vez de {concurso_pedido}"
+            )
+
+
+def parse_data_concurso(registro: Dict[str, Any]) -> date:
+    s = (registro.get("data") or "").strip()
     if not s:
-        raise RuntimeError("Não encontrei a data do concurso no retorno da Caixa.")
-
+        raise RuntimeError("Não encontrei a data do concurso no retorno da API.")
     try:
         return datetime.strptime(s, "%d/%m/%Y").date()
     except ValueError:
         pass
-
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).date()
     except ValueError:
         raise RuntimeError(f"Formato de data inesperado: {s}")
 
 
+# --- Busca de resultados ---
+def _url_fonte(fonte_id: str, base: str, concurso: Optional[int]) -> str:
+    if fonte_id == "guid_api":
+        return f"{base}/{concurso if concurso else 'ultimo'}"
+    if concurso is None:
+        return base
+    return f"{base}/{concurso}"
+
+
+@st.cache_data(ttl=600)
+def _buscar_remoto(concurso: Optional[int]) -> Dict[str, Any]:
+    erros: List[str] = []
+
+    for fonte_id, base in FONTES:
+        url = _url_fonte(fonte_id, base, concurso)
+        try:
+            r = requests.get(url, headers=_headers(), timeout=TIMEOUT_SEGUNDOS)
+
+            if r.status_code == 403:
+                raise RuntimeError("403 Forbidden (bloqueio de acesso automatizado)")
+            if r.status_code == 404:
+                raise RuntimeError("404 (concurso não encontrado nesta fonte)")
+            r.raise_for_status()
+
+            if not _is_json_response(r):
+                raise RuntimeError("a resposta não veio em JSON")
+
+            registro = _normalizar_registro(r.json())
+            _validar_registro(registro, concurso)
+            return registro
+
+        except Exception as e:
+            erros.append(f"{fonte_id} -> {e}")
+            continue
+
+    detalhes = " | ".join(erros) if erros else "nenhuma fonte configurada"
+    raise RuntimeError(
+        "Nenhuma fonte de resultados respondeu. Detalhe por fonte: " + detalhes
+    )
+
+
+def buscar_resultado(concurso: Optional[int], forcar_atualizacao: bool = False) -> Dict[str, Any]:
+    """
+    concurso=None busca o último resultado.
+    forcar_atualizacao=True ignora o cache.
+    """
+    if forcar_atualizacao:
+        _buscar_remoto.clear()
+    return _buscar_remoto(concurso)
+
+
+def buscar_ultimo_numero(forcar_atualizacao: bool = False) -> int:
+    registro = buscar_resultado(None, forcar_atualizacao=forcar_atualizacao)
+    numero = registro.get("numero")
+    if numero is None:
+        raise RuntimeError("A API não informou o número do último concurso.")
+    return int(numero)
+
+
+# --- Conferência ---
+def calcular_premio_por_acertos(registro: Dict[str, Any], acertos: int) -> float:
+    if acertos < 11 or acertos > 15:
+        return 0.0
+    premios = registro.get("premios") or {}
+    return float(premios.get(acertos, 0.0))
+
+
 def exibir_conferencia_de_jogos(
     titulo_bloco: str,
     jogos: List[List[int]],
     sorteadas: List[int],
-    data: Dict[str, Any],
+    registro: Dict[str, Any],
     prefixo_nome: str,
 ) -> float:
     total_bloco = 0.0
     st.subheader(titulo_bloco)
-
     sorteadas_set = set(sorteadas)
 
     for idx, jogo in enumerate(jogos, start=1):
         acertos_set = set(jogo) & sorteadas_set
         qtd = len(acertos_set)
-        premio = calcular_premio_por_acertos(data, qtd)
+        premio = calcular_premio_por_acertos(registro, qtd)
         total_bloco += premio
 
         with st.container(border=True):
@@ -551,21 +654,16 @@ def exibir_conferencia_de_jogos(
             )
 
             c1, c2, c3 = st.columns(3)
-
             with c1:
                 st.metric("Acertos", f"{qtd}")
 
             with c2:
                 st.markdown(
-                    "<p style='font-size: 14px; margin-bottom: 6px; color: var(--muted); text-align: center;'>Situação</p>",
+                    "<p style='font-size: 14px; margin-bottom: 6px; "
+                    "color: var(--muted); text-align: center;'>Situação</p>",
                     unsafe_allow_html=True,
                 )
-                img_file = "certo.png" if qtd >= 11 else "errado.png"
-                img_uri = img_to_data_uri(img_file)
-                st.markdown(
-                    f"""<div class="status-wrap"><img class="status-img" src="{img_uri}" alt="status"></div>""",
-                    unsafe_allow_html=True,
-                )
+                st.markdown(render_status(qtd >= 11), unsafe_allow_html=True)
 
             with c3:
                 st.metric("Prêmio", formatar_moeda_br(premio))
@@ -574,20 +672,91 @@ def exibir_conferencia_de_jogos(
             render_chips_com_acertos(sorted(jogo), acertos_set)
 
             if qtd >= 11 and premio == 0.0:
-                st.warning("Não consegui ler o valor do prêmio dessa faixa no retorno da Caixa (veio 0).")
+                st.warning(
+                    "Não consegui ler o valor do prêmio dessa faixa no retorno da API (veio 0)."
+                )
 
     return total_bloco
 
 
-def total_por_grupo(data: Dict[str, Any], sorteadas: List[int], jogos: List[List[int]]) -> float:
+def total_por_grupo(registro: Dict[str, Any], sorteadas: List[int], jogos: List[List[int]]) -> float:
     total = 0.0
     sset = set(sorteadas)
     for jogo in jogos:
         acertos = len(set(jogo) & sset)
-        total += calcular_premio_por_acertos(data, acertos)
+        total += calcular_premio_por_acertos(registro, acertos)
     return total
 
 
+def render_conferencia(registro: Dict[str, Any], usar_extras: bool) -> None:
+    sorteadas = registro["dezenas"]
+    numero = registro.get("numero")
+    numero_txt = numero if numero is not None else "N/A"
+
+    data_txt = "N/A"
+    if registro.get("data"):
+        try:
+            data_txt = parse_data_concurso(registro).strftime("%d/%m/%Y")
+        except Exception:
+            data_txt = registro.get("data") or "N/A"
+
+    with st.container(border=True):
+        st.subheader(f"Concurso {numero_txt}")
+        st.caption(f"Data: {data_txt}")
+        st.write("**Dezenas sorteadas:**")
+        render_chips(sorteadas, variant="default")
+
+    total = 0.0
+    total += exibir_conferencia_de_jogos(
+        titulo_bloco="Jogos Fixos",
+        jogos=GAMES,
+        sorteadas=sorteadas,
+        registro=registro,
+        prefixo_nome="Jogo",
+    )
+
+    if usar_extras:
+        with st.expander("Jogos Extras", expanded=True):
+            total += exibir_conferencia_de_jogos(
+                titulo_bloco="Conferência dos Jogos Extras",
+                jogos=EXTRA_GAMES,
+                sorteadas=sorteadas,
+                registro=registro,
+                prefixo_nome="Jogo Extra",
+            )
+
+    with st.container(border=True):
+        st.subheader("Total")
+        st.metric(
+            "Total ganho (somando os jogos selecionados)",
+            formatar_moeda_br(total),
+        )
+
+
+def _parse_dezenas_texto(texto: str) -> List[int]:
+    limpo = (
+        texto.replace(",", " ")
+        .replace(";", " ")
+        .replace("-", " ")
+        .replace("|", " ")
+    )
+    partes = [p for p in limpo.split() if p]
+    nums: List[int] = []
+    for p in partes:
+        try:
+            nums.append(int(p))
+        except ValueError:
+            raise RuntimeError(f"Valor inválido: '{p}'. Use apenas números de 1 a 25.")
+    if len(nums) != 15:
+        raise RuntimeError(f"Informe exatamente 15 dezenas (recebi {len(nums)}).")
+    if len(set(nums)) != 15:
+        raise RuntimeError("Há dezenas repetidas.")
+    if any(n < 1 or n > 25 for n in nums):
+        raise RuntimeError("As dezenas devem estar entre 1 e 25.")
+    return sorted(nums)
+
+
+# --- Frequência ---
 def calcular_frequencia_no_periodo(dt_ini: date, dt_fim: date) -> Tuple[Dict[int, int], int]:
     if dt_ini > dt_fim:
         raise RuntimeError("Data inicial maior que a data final.")
@@ -596,37 +765,44 @@ def calcular_frequencia_no_periodo(dt_ini: date, dt_fim: date) -> Tuple[Dict[int
     concursos_encontrados = 0
 
     try:
-        data_ultimo = buscar_resultado(None)
-        ultimo_num = int(data_ultimo.get("numero") or data_ultimo.get("numeroConcurso"))
-
-        limite_concursos = 900
-        verificados = 0
-
-        for num in range(ultimo_num, 0, -1):
-            if verificados >= limite_concursos:
-                break
-
-            verificados += 1
-
-            try:
-                data = buscar_resultado(num)
-                dt_concurso = parse_data_concurso(data)
-
-                if dt_concurso < dt_ini:
-                    break
-
-                if dt_ini <= dt_concurso <= dt_fim:
-                    dezenas = extrair_dezenas_sorteadas(data)
-                    for d in dezenas:
-                        freq[d] += 1
-                    concursos_encontrados += 1
-
-            except Exception:
-                continue
-
+        ultimo_num = buscar_ultimo_numero()
     except Exception as e:
         st.error(f"Erro na busca de frequências: {e}")
         return freq, 0
+
+    verificados = 0
+    falhas_seguidas = 0
+
+    for num in range(ultimo_num, 0, -1):
+        if verificados >= LIMITE_CONCURSOS_BUSCA:
+            st.warning(
+                f"Limite de {LIMITE_CONCURSOS_BUSCA} concursos por busca atingido. "
+                "Considere reduzir o período."
+            )
+            break
+
+        verificados += 1
+        try:
+            registro = buscar_resultado(num)
+            dt_concurso = parse_data_concurso(registro)
+            falhas_seguidas = 0
+
+            if dt_concurso < dt_ini:
+                break
+            if dt_ini <= dt_concurso <= dt_fim:
+                for d in registro["dezenas"]:
+                    freq[d] += 1
+                concursos_encontrados += 1
+
+        except Exception:
+            falhas_seguidas += 1
+            if falhas_seguidas >= MAX_FALHAS_SEGUIDAS:
+                st.warning(
+                    "A busca foi interrompida após várias falhas seguidas na API. "
+                    "Tente novamente mais tarde."
+                )
+                break
+            continue
 
     return freq, concursos_encontrados
 
@@ -634,12 +810,10 @@ def calcular_frequencia_no_periodo(dt_ini: date, dt_fim: date) -> Tuple[Dict[int
 def montar_jogo_por_frequencia(freq: Dict[int, int], qtd_dezenas: int, modo: str) -> List[int]:
     if qtd_dezenas not in (15, 16):
         raise RuntimeError("Quantidade de dezenas inválida (use 15 ou 16).")
-
     if not freq or all(v == 0 for v in freq.values()):
         return sorted(random.sample(range(1, 26), qtd_dezenas))
 
     itens = list(freq.items())
-
     if modo == "mais":
         itens.sort(key=lambda x: (-x[1], x[0]))
     elif modo == "menos":
@@ -648,34 +822,24 @@ def montar_jogo_por_frequencia(freq: Dict[int, int], qtd_dezenas: int, modo: str
         raise RuntimeError("Modo inválido (use 'mais' ou 'menos').")
 
     jogo = [dez for dez, _cnt in itens[:qtd_dezenas]]
-
     if len(jogo) != qtd_dezenas:
         numeros_faltando = qtd_dezenas - len(jogo)
         numeros_disponiveis = [n for n in range(1, 26) if n not in jogo]
         jogo.extend(random.sample(numeros_disponiveis, numeros_faltando))
-
     return sorted(jogo)
 
 
 def montar_jogo_combinado(freq: Dict[int, int], qtd_dezenas: int) -> List[int]:
-    """
-    Combina números mais sorteados e menos sorteados, removendo repetições.
-    """
     if qtd_dezenas not in (15, 16):
         raise RuntimeError("Quantidade de dezenas inválida (use 15 ou 16).")
-
     if not freq or all(v == 0 for v in freq.values()):
         return sorted(random.sample(range(1, 26), qtd_dezenas))
 
     itens = list(freq.items())
 
-    # Mais sorteados (top metade)
-    itens_mais = sorted(itens, key=lambda x: (-x[1], x[0]))[:qtd_dezenas // 2]
+    itens_mais = sorted(itens, key=lambda x: (-x[1], x[0]))[: qtd_dezenas // 2]
+    itens_menos = sorted(itens, key=lambda x: (x[1], x[0]))[: qtd_dezenas // 2]
 
-    # Menos sorteados (top metade)
-    itens_menos = sorted(itens, key=lambda x: (x[1], x[0]))[:qtd_dezenas // 2]
-
-    # Combinar sem repetições
     jogo_set = set()
     for dez, _ in itens_mais + itens_menos:
         jogo_set.add(dez)
@@ -684,7 +848,6 @@ def montar_jogo_combinado(freq: Dict[int, int], qtd_dezenas: int) -> List[int]:
 
     jogo = sorted(list(jogo_set))
 
-    # Completar com números aleatórios se necessário
     if len(jogo) < qtd_dezenas:
         numeros_faltando = qtd_dezenas - len(jogo)
         numeros_disponiveis = [n for n in range(1, 26) if n not in jogo]
@@ -694,30 +857,21 @@ def montar_jogo_combinado(freq: Dict[int, int], qtd_dezenas: int) -> List[int]:
 
 
 def montar_metodo_16_9(freq: Dict[int, int]) -> Tuple[List[int], List[int]]:
-    """
-    Retorna 16 números mais sorteados e 9 números menos sorteados.
-    """
     if not freq or all(v == 0 for v in freq.values()):
         todos_numeros = list(range(1, 26))
         random.shuffle(todos_numeros)
-        mais_sorteados = sorted(todos_numeros[:16])
-        menos_sorteados = sorted(todos_numeros[16:])
-        return mais_sorteados, menos_sorteados
+        return sorted(todos_numeros[:16]), sorted(todos_numeros[16:])
 
     itens = list(freq.items())
-
-    # Ordenar por frequência (mais sorteados primeiro)
     itens.sort(key=lambda x: (-x[1], x[0]))
 
-    # Pegar os 16 mais sorteados
     mais_sorteados = [dez for dez, _ in itens[:16]]
-
-    # Pegar os 9 menos sorteados (últimos 9 da lista ordenada)
     menos_sorteados = [dez for dez, _ in itens[-9:]]
 
     return sorted(mais_sorteados), sorted(menos_sorteados)
 
-                # --- TELA INICIAL DE SELEÇÃO DE TEMA ---
+
+# --- TELA INICIAL DE SELEÇÃO DE TEMA ---
 if "tema_selecionado" not in st.session_state:
     st.session_state["tema_selecionado"] = None
 
@@ -731,7 +885,6 @@ if st.session_state["tema_selecionado"] is None:
         """,
         unsafe_allow_html=True,
     )
-
     col1, col2 = st.columns(2)
     with col1:
         if st.button("☀️ Claro", type="primary", use_container_width=True):
@@ -741,14 +894,13 @@ if st.session_state["tema_selecionado"] is None:
         if st.button("🌙 Escuro", type="primary", use_container_width=True):
             st.session_state["tema_selecionado"] = "Escuro"
             st.rerun()
-
     st.stop()
 
 # --- Aplicar tema selecionado ---
 modo_visual = st.session_state["tema_selecionado"]
 aplicar_tema_visual(modo_visual)
 
-# --- Header (sem o card Claro/Escuro do canto) ---
+# --- Header ---
 st.markdown(
     """
     <div id="lf-header">
@@ -760,7 +912,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Botão para alternar tema (mantido)
 if st.button("Alternar Tema", key="theme_toggle_btn", help="Clique para alternar o tema"):
     st.session_state["tema_selecionado"] = "Escuro" if modo_visual == "Claro" else "Claro"
     st.rerun()
@@ -779,54 +930,73 @@ with st.container(border=True):
         "Número do concurso",
         min_value=1,
         step=1,
+        value=1,
         disabled=use_ultimo,
-        help="Desmarque 'Usar último concurso' para digitar um concurso específico.",
+        help="Desmarque 'Último concurso' para digitar um concurso específico.",
+    )
+
+    forcar = st.checkbox(
+        "Forçar atualização (ignorar cache)",
+        value=False,
+        help="Use quando o app insistir em mostrar um resultado antigo.",
     )
 
     if st.button("Conferir", type="primary"):
-        with st.spinner("Buscando dados do concurso na Caixa..."):
+        with st.spinner("Buscando dados do concurso..."):
             try:
                 concurso_num = None if use_ultimo else int(concurso)
-                data = buscar_resultado(concurso_num)
-                sorteadas = extrair_dezenas_sorteadas(data)
-
-                numero_concurso = data.get("numero") or data.get("numeroConcurso") or (
-                    concurso_num if concurso_num else "N/A"
-                )
-                data_apuracao = data.get("dataApuracao") or data.get("data") or "N/A"
-
-                with st.container(border=True):
-                    st.subheader(f"Concurso {numero_concurso}")
-                    st.caption(f"Data: {data_apuracao}")
-                    st.write("**Dezenas sorteadas:**")
-                    render_chips(sorteadas, variant="default")
-
-                total = 0.0
-                total += exibir_conferencia_de_jogos(
-                    titulo_bloco="Jogos Fixos",
-                    jogos=GAMES,
-                    sorteadas=sorteadas,
-                    data=data,
-                    prefixo_nome="Jogo",
-                )
-
-                if usar_extras:
-                    with st.expander("Jogos Extras", expanded=True):
-                        total += exibir_conferencia_de_jogos(
-                            titulo_bloco="Conferência dos Jogos Extras",
-                            jogos=EXTRA_GAMES,
-                            sorteadas=sorteadas,
-                            data=data,
-                            prefixo_nome="Jogo Extra",
-                        )
-
-                with st.container(border=True):
-                    st.subheader("Total")
-                    st.metric("Total ganho (somando os jogos selecionados)", formatar_moeda_br(total))
-
+                registro = buscar_resultado(concurso_num, forcar_atualizacao=forcar)
+                render_conferencia(registro, usar_extras)
             except Exception as e:
                 st.error(f"Erro: {e}")
+                st.info(
+                    "Se o bloqueio da Caixa persistir, use o **modo manual** abaixo "
+                    "para conferir mesmo assim."
+                )
 
+    with st.expander("🛠️ Modo manual (usar se a Caixa bloquear)"):
+        st.caption(
+            "Digite as 15 dezenas sorteadas separadas por espaço ou vírgula. "
+            "Preencha os prêmios que você conhece; os demais podem ficar em 0."
+        )
+
+        texto_dezenas = st.text_input(
+            "Dezenas sorteadas",
+            placeholder="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15",
+            key="manual_dezenas",
+        )
+
+        mc1, mc2, mc3, mc4, mc5 = st.columns(5)
+        with mc1:
+            p11 = st.number_input("11 acertos", min_value=0.0, step=1.0, value=0.0, format="%.2f", key="p11")
+        with mc2:
+            p12 = st.number_input("12 acertos", min_value=0.0, step=1.0, value=0.0, format="%.2f", key="p12")
+        with mc3:
+            p13 = st.number_input("13 acertos", min_value=0.0, step=1.0, value=0.0, format="%.2f", key="p13")
+        with mc4:
+            p14 = st.number_input("14 acertos", min_value=0.0, step=1.0, value=0.0, format="%.2f", key="p14")
+        with mc5:
+            p15 = st.number_input("15 acertos", min_value=0.0, step=1.0, value=0.0, format="%.2f", key="p15")
+
+        if st.button("Conferir com dados manuais"):
+            try:
+                dezenas_manuais = _parse_dezenas_texto(texto_dezenas)
+                registro_manual = {
+                    "numero": None if use_ultimo else int(concurso),
+                    "data": "",
+                    "dezenas": dezenas_manuais,
+                    "premios": {
+                        11: float(p11),
+                        12: float(p12),
+                        13: float(p13),
+                        14: float(p14),
+                        15: float(p15),
+                    },
+                }
+                _validar_registro(registro_manual, None)
+                render_conferencia(registro_manual, usar_extras)
+            except Exception as e:
+                st.error(f"Erro: {e}")
 
 # --- Histórico ---
 with st.expander("📅 Histórico", expanded=False):
@@ -860,42 +1030,51 @@ with st.expander("📅 Histórico", expanded=False):
         if dt_ini > dt_fim:
             st.error("A **Data inicial** não pode ser maior que a **Data final**.")
         else:
-            with st.spinner("Buscando histórico na Caixa..."):
+            with st.spinner("Buscando histórico..."):
                 try:
-                    data_ultimo = buscar_resultado(None)
-                    ultimo_num = int(data_ultimo.get("numero") or data_ultimo.get("numeroConcurso"))
+                    ultimo_num = buscar_ultimo_numero()
 
                     totais_fixos_por_dia: Dict[str, float] = {}
                     totais_extras_por_dia: Dict[str, float] = {}
 
-                    limite_concursos = 700
                     verificados = 0
+                    falhas_seguidas = 0
 
                     for num in range(ultimo_num, 0, -1):
-                        if verificados >= limite_concursos:
-                            st.warning(f"Limite de {limite_concursos} concursos atingido. Parando a busca.")
+                        if verificados >= LIMITE_CONCURSOS_BUSCA:
+                            st.warning(
+                                f"Limite de {LIMITE_CONCURSOS_BUSCA} concursos atingido. "
+                                "Parando a busca."
+                            )
                             break
 
                         verificados += 1
-
                         try:
-                            data = buscar_resultado(num)
-                            dt_concurso = parse_data_concurso(data)
+                            registro = buscar_resultado(num)
+                            dt_concurso = parse_data_concurso(registro)
+                            falhas_seguidas = 0
 
                             if dt_concurso < dt_ini:
                                 break
-
                             if dt_ini <= dt_concurso <= dt_fim:
-                                sorteadas = extrair_dezenas_sorteadas(data)
-
-                                total_fixos = total_por_grupo(data, sorteadas, GAMES)
-                                total_extras = total_por_grupo(data, sorteadas, EXTRA_GAMES)
-
+                                sorteadas = registro["dezenas"]
+                                total_fixos = total_por_grupo(registro, sorteadas, GAMES)
+                                total_extras = total_por_grupo(registro, sorteadas, EXTRA_GAMES)
                                 chave = dt_concurso.strftime("%d/%m/%Y")
-                                totais_fixos_por_dia[chave] = totais_fixos_por_dia.get(chave, 0.0) + total_fixos
-                                totais_extras_por_dia[chave] = totais_extras_por_dia.get(chave, 0.0) + total_extras
+                                totais_fixos_por_dia[chave] = (
+                                    totais_fixos_por_dia.get(chave, 0.0) + total_fixos
+                                )
+                                totais_extras_por_dia[chave] = (
+                                    totais_extras_por_dia.get(chave, 0.0) + total_extras
+                                )
 
                         except Exception:
+                            falhas_seguidas += 1
+                            if falhas_seguidas >= MAX_FALHAS_SEGUIDAS:
+                                st.warning(
+                                    "Busca interrompida após várias falhas seguidas na API."
+                                )
+                                break
                             continue
 
                     dias_disponiveis = sorted(
@@ -906,10 +1085,8 @@ with st.expander("📅 Histórico", expanded=False):
                     st.session_state["hist_dias"] = dias_disponiveis
                     st.session_state["hist_fixos"] = totais_fixos_por_dia
                     st.session_state["hist_extras"] = totais_extras_por_dia
-
                     st.session_state["hist_extras_multiselect"] = []
                     st.session_state["hist_action"] = None
-
                     st.rerun()
 
                 except Exception as e:
@@ -919,8 +1096,8 @@ with st.expander("📅 Histórico", expanded=False):
         dias = st.session_state["hist_dias"]
         fixos = st.session_state["hist_fixos"]
         extras = st.session_state["hist_extras"]
-
         action = st.session_state.get("hist_action")
+
         if action == "select_all":
             st.session_state["hist_extras_multiselect"] = list(dias)
             st.session_state["hist_action"] = None
@@ -952,15 +1129,15 @@ with st.expander("📅 Histórico", expanded=False):
         st.subheader("Resultado no período")
 
         total_periodo = 0.0
-
         cols_per_row = 2
         cols = st.columns(cols_per_row)
 
         for i, dia in enumerate(dias):
             total_fixos = fixos.get(dia, 0.0)
             total_extras = extras.get(dia, 0.0) if dia in dias_extras_set else 0.0
-
-            custo_extras = (VALOR_JOGO_EXTRA * QTD_JOGOS_EXTRAS_DIA) if dia in dias_extras_set else 0.0
+            custo_extras = (
+                (VALOR_JOGO_EXTRA * QTD_JOGOS_EXTRAS_DIA) if dia in dias_extras_set else 0.0
+            )
 
             total_dia_bruto = total_fixos + total_extras
             total_dia_liquido = total_dia_bruto - custo_extras
@@ -990,7 +1167,6 @@ with st.expander("📅 Histórico", expanded=False):
         st.subheader("Total no período")
         st.metric("Total (líquido)", formatar_moeda_br(total_periodo))
 
-
 # --- Sugestão de jogos ---
 with st.expander("📊 Sugestão de jogos", expanded=False):
     a1, a2 = st.columns(2)
@@ -1007,42 +1183,46 @@ with st.expander("📊 Sugestão de jogos", expanded=False):
         else:
             with st.spinner("Lendo concursos do período e calculando frequências..."):
                 try:
-                    freq, concursos_encontrados = calcular_frequencia_no_periodo(analise_ini, analise_fim)
+                    freq, concursos_encontrados = calcular_frequencia_no_periodo(
+                        analise_ini, analise_fim
+                    )
 
                     if concursos_encontrados == 0:
                         st.warning("Não encontrei concursos dentro do período selecionado.")
                     else:
                         with st.container(border=True):
                             st.subheader("Resumo da análise")
-                            periodo_txt = f"{analise_ini.strftime('%d/%m/%Y')} a {analise_fim.strftime('%d/%m/%Y')}"
+                            periodo_txt = (
+                                f"{analise_ini.strftime('%d/%m/%Y')} a "
+                                f"{analise_fim.strftime('%d/%m/%Y')}"
+                            )
                             st.markdown(
                                 f'<div class="small-muted"><b>Período:</b> {periodo_txt}</div>',
                                 unsafe_allow_html=True,
                             )
-
                             c1, c2 = st.columns(2)
                             with c1:
                                 st.metric("Quantidade de Concursos", f"{concursos_encontrados}")
                             with c2:
                                 st.metric("Jogos", f"{qtd_dezenas} dezenas")
 
-                        jogo_mais = montar_jogo_por_frequencia(freq, qtd_dezenas=qtd_dezenas, modo="mais")
-                        jogo_menos = montar_jogo_por_frequencia(freq, qtd_dezenas=qtd_dezenas, modo="menos")
+                        jogo_mais = montar_jogo_por_frequencia(
+                            freq, qtd_dezenas=qtd_dezenas, modo="mais"
+                        )
+                        jogo_menos = montar_jogo_por_frequencia(
+                            freq, qtd_dezenas=qtd_dezenas, modo="menos"
+                        )
                         jogo_combinado = montar_jogo_combinado(freq, qtd_dezenas=qtd_dezenas)
 
-                        # Layout em 3 colunas para os 3 tipos de jogos
                         col1, col2, col3 = st.columns(3)
-
                         with col1:
                             with st.container(border=True):
                                 st.subheader("Mais sorteados")
                                 render_chips(jogo_mais, variant="ok")
-
                         with col2:
                             with st.container(border=True):
                                 st.subheader("Menos sorteados")
                                 render_chips(jogo_menos, variant="bad")
-
                         with col3:
                             with st.container(border=True):
                                 st.subheader("Combinado")
@@ -1061,7 +1241,9 @@ with st.expander("📊 Sugestão de jogos", expanded=False):
         else:
             with st.spinner("Calculando Método 16/9..."):
                 try:
-                    freq, concursos_encontrados = calcular_frequencia_no_periodo(analise_ini, analise_fim)
+                    freq, concursos_encontrados = calcular_frequencia_no_periodo(
+                        analise_ini, analise_fim
+                    )
 
                     if concursos_encontrados == 0:
                         st.warning("Não encontrei concursos dentro do período selecionado.")
@@ -1069,33 +1251,34 @@ with st.expander("📊 Sugestão de jogos", expanded=False):
                         mais_sorteados, menos_sorteados = montar_metodo_16_9(freq)
 
                         st.markdown("""
-                        **Como funciona:** 
+                        **Como funciona:**
                         - **16 números mais sorteados** (azul): Maior probabilidade histórica
                         - **9 números menos sorteados** (laranja): Podem "sair da seca"
                         """)
 
                         col1, col2 = st.columns(2)
-
                         with col1:
                             with st.container(border=True):
                                 st.subheader("16 Mais Sorteados")
-                                st.caption(f"Período: {analise_ini.strftime('%d/%m/%Y')} a {analise_fim.strftime('%d/%m/%Y')}")
+                                st.caption(
+                                    f"Período: {analise_ini.strftime('%d/%m/%Y')} a "
+                                    f"{analise_fim.strftime('%d/%m/%Y')}"
+                                )
                                 render_chips(mais_sorteados, variant="metodo-mais")
-
                         with col2:
                             with st.container(border=True):
                                 st.subheader("9 Menos Sorteados")
-                                st.caption(f"Período: {analise_ini.strftime('%d/%m/%Y')} a {analise_fim.strftime('%d/%m/%Y')}")
+                                st.caption(
+                                    f"Período: {analise_ini.strftime('%d/%m/%Y')} a "
+                                    f"{analise_fim.strftime('%d/%m/%Y')}"
+                                )
                                 render_chips(menos_sorteados, variant="metodo-menos")
 
-                        # Mostrar estatísticas
                         st.markdown("---")
                         col_stats1, col_stats2 = st.columns(2)
-
                         with col_stats1:
                             st.metric("Total de números", "25")
                             st.caption("16 + 9 = 25 números")
-
                         with col_stats2:
                             st.metric("Cobertura", "100%")
                             st.caption("Cobre todos os 25 números da Lotofácil")
