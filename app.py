@@ -5,6 +5,7 @@ from datetime import datetime, date
 import base64
 import os
 import random
+import re
 
 # --- Configuração da Página ---
 st.set_page_config(page_title="Lotofácil 2026", layout="centered")
@@ -27,10 +28,12 @@ EXTRA_GAMES: List[List[int]] = [
     [3, 4, 7, 8, 9, 11, 12, 13, 14, 17, 18, 19, 22, 23, 24],
 ]
 
-# --- Fontes de dados (tentadas nesta ordem) ---
-# A antiga "loteriascaixa-api.herokuapp.com" saiu do ar (fim dos planos
-# gratuitos do Heroku) e por isso foi removida.
+# --- Fontes de dados ---
+# A primeira fonte (1) é um espelho JSON estático no GitHub, atualizado por CRON.
+# Ela NÃO bloqueia por IP, então funciona no Streamlit Cloud.
+# As demais são tentadas em seguida (funcionam bem rodando localmente no Brasil).
 FONTES: List[Tuple[str, str]] = [
+    ("github_json", "https://raw.githubusercontent.com/maickon/free-apiloterias/refs/heads/master/database/lotofacil"),
     ("caixa_servicebus", "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil"),
     ("caixa_cache", "https://www.caixa.gov.br/loterias/_cache/webapi/lotofacil"),
     ("guid_api", "https://api.guidi.dev.br/loteria/lotofacil"),
@@ -39,10 +42,9 @@ FONTES: List[Tuple[str, str]] = [
 VALOR_JOGO_EXTRA = 3.50
 QTD_JOGOS_EXTRAS_DIA = 3
 
-# Limites de segurança para não travar o app em buscas longas
 LIMITE_CONCURSOS_BUSCA = 200
 MAX_FALHAS_SEGUIDAS = 5
-TIMEOUT_SEGUNDOS = 12
+TIMEOUT_SEGUNDOS = 15
 
 
 # --- Visual (CSS) ---
@@ -327,10 +329,6 @@ def img_to_data_uri(path: str) -> str:
 
 
 def render_status(ok: bool) -> str:
-    """
-    Usa certo.png / errado.png se existirem.
-    Se não existirem, devolve emoji em vez de quebrar o app.
-    """
     arquivo = "certo.png" if ok else "errado.png"
     if os.path.exists(arquivo):
         try:
@@ -388,10 +386,6 @@ def formatar_moeda_br(valor: float) -> str:
 
 
 def _to_float_brasil(valor: Any) -> float:
-    """
-    Aceita 1234.56, "1.234,56", "R$ 1.234,56" e "1650000.00".
-    Antes, string com ponto decimal era multiplicada por 100 por engano.
-    """
     try:
         if isinstance(valor, bool):
             return 0.0
@@ -421,11 +415,6 @@ def _headers() -> Dict[str, str]:
     }
 
 
-def _is_json_response(resp: requests.Response) -> bool:
-    content_type = (resp.headers.get("content-type") or "").lower()
-    return "json" in content_type
-
-
 def _to_int_list(val: Any) -> List[int]:
     if not isinstance(val, list):
         return []
@@ -440,9 +429,9 @@ def _to_int_list(val: Any) -> List[int]:
 
 def _extrair_premios(data: Dict[str, Any]) -> Dict[int, float]:
     """
-    Converte as duas estruturas de premiação conhecidas para {acertos: valor}:
-      - Caixa:       [{"faixa": 1, "valorPremio": 1234.56}, ...]
-      - Alternativa: [{"acertos": 15, "premio": 1234.56}, ...]
+    Converte as estruturas de premiação conhecidas para {acertos: valor}:
+      - Padrão Caixa:  [{"faixa": 1, "valorPremio": 1234.56}, ...]
+      - Alternativa:   [{"acertos": 15, "premio": 1234.56}, ...]
     """
     premios: Dict[int, float] = {}
     rateios = (
@@ -487,10 +476,6 @@ def _extrair_premios(data: Dict[str, Any]) -> Dict[int, float]:
 
 
 def _normalizar_registro(data: Any) -> Dict[str, Any]:
-    """
-    Formato único usado pelo app:
-      {"numero": int|None, "data": str, "dezenas": [15 ints], "premios": {acertos: valor}}
-    """
     if isinstance(data, list):
         if not data:
             raise RuntimeError("Resposta da API veio vazia.")
@@ -565,6 +550,9 @@ def parse_data_concurso(registro: Dict[str, Any]) -> date:
 
 # --- Busca de resultados ---
 def _url_fonte(fonte_id: str, base: str, concurso: Optional[int]) -> str:
+    if fonte_id == "github_json":
+        alvo = str(concurso) if concurso else "_ultimo"
+        return f"{base}/{alvo}.json"
     if fonte_id == "guid_api":
         return f"{base}/{concurso if concurso else 'ultimo'}"
     if concurso is None:
@@ -586,9 +574,6 @@ def _buscar_remoto(concurso: Optional[int]) -> Dict[str, Any]:
             if r.status_code == 404:
                 raise RuntimeError("404 (concurso não encontrado nesta fonte)")
             r.raise_for_status()
-
-            if not _is_json_response(r):
-                raise RuntimeError("a resposta não veio em JSON")
 
             registro = _normalizar_registro(r.json())
             _validar_registro(registro, concurso)
@@ -636,6 +621,7 @@ def exibir_conferencia_de_jogos(
     sorteadas: List[int],
     registro: Dict[str, Any],
     prefixo_nome: str,
+    avisar_premio_ausente: bool = True,
 ) -> float:
     total_bloco = 0.0
     st.subheader(titulo_bloco)
@@ -671,7 +657,7 @@ def exibir_conferencia_de_jogos(
             st.write("**Números do jogo:**")
             render_chips_com_acertos(sorted(jogo), acertos_set)
 
-            if qtd >= 11 and premio == 0.0:
+            if avisar_premio_ausente and qtd >= 11 and premio == 0.0:
                 st.warning(
                     "Não consegui ler o valor do prêmio dessa faixa no retorno da API (veio 0)."
                 )
@@ -688,7 +674,11 @@ def total_por_grupo(registro: Dict[str, Any], sorteadas: List[int], jogos: List[
     return total
 
 
-def render_conferencia(registro: Dict[str, Any], usar_extras: bool) -> None:
+def render_conferencia(
+    registro: Dict[str, Any],
+    usar_extras: bool,
+    avisar_premio_ausente: bool = True,
+) -> None:
     sorteadas = registro["dezenas"]
     numero = registro.get("numero")
     numero_txt = numero if numero is not None else "N/A"
@@ -713,6 +703,7 @@ def render_conferencia(registro: Dict[str, Any], usar_extras: bool) -> None:
         sorteadas=sorteadas,
         registro=registro,
         prefixo_nome="Jogo",
+        avisar_premio_ausente=avisar_premio_ausente,
     )
 
     if usar_extras:
@@ -723,6 +714,7 @@ def render_conferencia(registro: Dict[str, Any], usar_extras: bool) -> None:
                 sorteadas=sorteadas,
                 registro=registro,
                 prefixo_nome="Jogo Extra",
+                avisar_premio_ausente=avisar_premio_ausente,
             )
 
     with st.container(border=True):
@@ -733,27 +725,34 @@ def render_conferencia(registro: Dict[str, Any], usar_extras: bool) -> None:
         )
 
 
-def _parse_dezenas_texto(texto: str) -> List[int]:
-    limpo = (
-        texto.replace(",", " ")
-        .replace(";", " ")
-        .replace("-", " ")
-        .replace("|", " ")
-    )
-    partes = [p for p in limpo.split() if p]
-    nums: List[int] = []
-    for p in partes:
-        try:
-            nums.append(int(p))
-        except ValueError:
-            raise RuntimeError(f"Valor inválido: '{p}'. Use apenas números de 1 a 25.")
-    if len(nums) != 15:
-        raise RuntimeError(f"Informe exatamente 15 dezenas (recebi {len(nums)}).")
-    if len(set(nums)) != 15:
-        raise RuntimeError("Há dezenas repetidas.")
-    if any(n < 1 or n > 25 for n in nums):
-        raise RuntimeError("As dezenas devem estar entre 1 e 25.")
-    return sorted(nums)
+def extrair_dezenas_de_texto(texto: str) -> List[int]:
+    """
+    Aceita tanto "01 02 03 ..." quanto o texto completo copiado do site da Caixa.
+    Extrai os números de 1 a 25, sem repetir.
+    """
+    if not texto or not texto.strip():
+        raise RuntimeError("Cole as 15 dezenas sorteadas.")
+
+    achados = re.findall(r"\d{1,2}", texto)
+
+    dezenas: List[int] = []
+    for a in achados:
+        n = int(a)
+        if 1 <= n <= 25 and n not in dezenas:
+            dezenas.append(n)
+
+    if len(dezenas) < 15:
+        raise RuntimeError(
+            f"Encontrei apenas {len(dezenas)} dezenas válidas (1 a 25). "
+            "Confira o texto colado."
+        )
+    if len(dezenas) > 15:
+        raise RuntimeError(
+            f"Encontrei {len(dezenas)} dezenas válidas. Cole apenas as 15 dezenas "
+            "sorteadas, sem valores de prêmio."
+        )
+
+    return sorted(dezenas)
 
 
 # --- Frequência ---
@@ -946,24 +945,43 @@ with st.container(border=True):
             try:
                 concurso_num = None if use_ultimo else int(concurso)
                 registro = buscar_resultado(concurso_num, forcar_atualizacao=forcar)
+                st.session_state["ultimo_registro"] = registro
                 render_conferencia(registro, usar_extras)
             except Exception as e:
                 st.error(f"Erro: {e}")
                 st.info(
-                    "Se o bloqueio da Caixa persistir, use o **modo manual** abaixo "
-                    "para conferir mesmo assim."
+                    "Se todas as fontes falharem, use o **modo manual** abaixo: "
+                    "cole as 15 dezenas e clique em conferir."
                 )
 
-    with st.expander("🛠️ Modo manual (usar se a Caixa bloquear)"):
+    # --- MODO MANUAL: pronto para usar, sem configuração ---
+    with st.expander("✍️ Modo manual (sem internet)", expanded=False):
         st.caption(
-            "Digite as 15 dezenas sorteadas separadas por espaço ou vírgula. "
-            "Preencha os prêmios que você conhece; os demais podem ficar em 0."
+            "Os jogos abaixo já estão carregados. Cole as 15 dezenas sorteadas "
+            "(pode colar o texto inteiro do resultado) e clique em conferir."
         )
 
-        texto_dezenas = st.text_input(
+        st.write("**Seus 4 jogos fixos:**")
+        for i, jogo in enumerate(GAMES, start=1):
+            st.caption(f"Jogo {i}")
+            render_chips(sorted(jogo), variant="default")
+
+        st.write("**Seus 3 jogos extras:**")
+        for i, jogo in enumerate(EXTRA_GAMES, start=1):
+            st.caption(f"Jogo Extra {i}")
+            render_chips(sorted(jogo), variant="default")
+
+        texto_dezenas = st.text_area(
             "Dezenas sorteadas",
-            placeholder="1 2 3 4 5 6 7 8 9 10 11 12 13 14 15",
+            value=st.session_state.get("manual_dezenas_prefill", ""),
+            placeholder="01 03 04 05 07 08 09 10 12 14 15 18 19 21 24",
+            height=90,
             key="manual_dezenas",
+        )
+
+        st.caption(
+            "Opcional: informe os prêmios por faixa. Se deixar em 0, "
+            "o app mostra apenas os acertos."
         )
 
         mc1, mc2, mc3, mc4, mc5 = st.columns(5)
@@ -978,9 +996,9 @@ with st.container(border=True):
         with mc5:
             p15 = st.number_input("15 acertos", min_value=0.0, step=1.0, value=0.0, format="%.2f", key="p15")
 
-        if st.button("Conferir com dados manuais"):
+        if st.button("✅ Conferir jogos com esses números"):
             try:
-                dezenas_manuais = _parse_dezenas_texto(texto_dezenas)
+                dezenas_manuais = extrair_dezenas_de_texto(texto_dezenas)
                 registro_manual = {
                     "numero": None if use_ultimo else int(concurso),
                     "data": "",
@@ -994,7 +1012,12 @@ with st.container(border=True):
                     },
                 }
                 _validar_registro(registro_manual, None)
-                render_conferencia(registro_manual, usar_extras)
+                st.session_state["manual_dezenas_prefill"] = texto_dezenas
+                render_conferencia(
+                    registro_manual,
+                    usar_extras=True,
+                    avisar_premio_ausente=False,
+                )
             except Exception as e:
                 st.error(f"Erro: {e}")
 
