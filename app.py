@@ -28,32 +28,11 @@ EXTRA_GAMES: List[List[int]] = [
     [3, 4, 7, 8, 9, 11, 12, 13, 14, 17, 18, 19, 22, 23, 24],
 ]
 
-# --- Fontes de dados ---
-# Ordem de tentativa. As duas primeiras são oficiais e só respondem a IPs
-# do Brasil. A terceira e a quarta funcionam de qualquer país.
-FONTES: List[Tuple[str, str, str]] = [
-    (
-        "caixa_servicebus",
-        "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil",
-        "Caixa oficial",
-    ),
-    (
-        "guid_api",
-        "https://api.guidi.dev.br/loteria/lotofacil",
-        "API guidi (só IP Brasil)",
-    ),
-    (
-        "moleniuk",
-        "https://api-loterias.moleniuk.com/api/lotofacil",
-        "API alternativa moleniuk",
-    ),
-    (
-        "github_json",
-        "https://raw.githubusercontent.com/maickon/free-apiloterias/refs/heads/master/database/lotofacil",
-        "Espelho JSON no GitHub",
-    ),
-]
-
+# --- Endereços das fontes ---
+CAIXA_URL = "https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil"
+GUIDI_URL = "https://api.guidi.dev.br/loteria/lotofacil"
+DEUNOBICHO_URL = "https://deunobicho.online/api/loterias/lotofacil"
+PORTAL_HOLANDA = "https://www.portaldoholanda.com.br/loterias/lotofacil"
 ESPELHO_BASE = (
     "https://raw.githubusercontent.com/maickon/free-apiloterias/"
     "refs/heads/master/database/lotofacil"
@@ -423,7 +402,7 @@ def _to_float_brasil(valor: Any) -> float:
 
 def _headers() -> Dict[str, str]:
     return {
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "application/json, text/html, */*",
         "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.8",
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -431,7 +410,6 @@ def _headers() -> Dict[str, str]:
             "Chrome/126.0.0.0 Safari/537.36"
         ),
         "Referer": "https://loterias.caixa.gov.br/",
-        "Origin": "https://loterias.caixa.gov.br",
     }
 
 
@@ -450,13 +428,12 @@ def _to_int_list(val: Any) -> List[int]:
 def _extrair_premios(data: Dict[str, Any]) -> Dict[int, float]:
     """
     Converte as estruturas de premiação conhecidas para {acertos: valor}.
-    Campos de valor aceitos: valorPremio, valor, premio, valor_premio.
     """
     premios: Dict[int, float] = {}
     rateios = (
         data.get("listaRateioPremio")
-        or data.get("premiacoes")
         or data.get("premios")
+        or data.get("premiacoes")
         or []
     )
     if isinstance(rateios, dict):
@@ -515,6 +492,7 @@ def _normalizar_registro(data: Any) -> Dict[str, Any]:
     dezenas = (
         _to_int_list(data.get("dezenasSorteadasOrdemSorteio"))
         or _to_int_list(data.get("listaDezenas"))
+        or _to_int_list(data.get("numeros"))
         or _to_int_list(data.get("dezenas"))
         or _to_int_list(data.get("dezenasSorteadas"))
     )
@@ -541,7 +519,7 @@ def _normalizar_registro(data: Any) -> Dict[str, Any]:
         "data": str(data_txt).strip(),
         "dezenas": sorted(dezenas),
         "premios": _extrair_premios(data),
-        "fonte": data.get("_fonte", ""),
+        "fonte": "",
     }
 
 
@@ -577,61 +555,220 @@ def parse_data_concurso(registro: Dict[str, Any]) -> date:
         raise RuntimeError(f"Formato de data inesperado: {s}")
 
 
-# --- Busca de resultados ---
-def _url_fonte(fonte_id: str, base: str, concurso: Optional[int]) -> str:
-    if fonte_id == "github_json":
-        return f"{base}/{concurso if concurso else '_ultimo'}.json"
-    if fonte_id == "guid_api":
-        return f"{base}/{concurso if concurso else 'ultimo'}"
-    if fonte_id == "moleniuk":
-        return f"{base}/{concurso if concurso else 'latest'}"
-    return base if concurso is None else f"{base}/{concurso}"
+# --- Leitura do Portal do Holanda (funciona fora do Brasil) ---
+def _limpar_html(html: str) -> str:
+    txt = re.sub(r"(?is)<(script|style).*?</\1>", " ", html)
+    txt = re.sub(r"(?s)<[^>]+>", " ", txt)
+    txt = txt.replace("&nbsp;", " ").replace("&amp;", "&")
+    txt = re.sub(r"\s+", " ", txt)
+    return txt.strip()
 
 
-@st.cache_data(ttl=600)
+def _parse_portal_holanda(html: str, esperado: int) -> Dict[str, Any]:
+    txt = _limpar_html(html)
+
+    m_num = re.search(r"Concurso\s+(\d{1,5})", txt)
+    if not m_num:
+        raise RuntimeError("página sem número de concurso")
+    if int(m_num.group(1)) != int(esperado):
+        raise RuntimeError(
+            f"página é do concurso {m_num.group(1)}, não do {esperado}"
+        )
+
+    dezenas: List[int] = []
+
+    m_ord = re.search(
+        r"Na ordem do sorteio[^0-9]{0,20}((?:\d{1,2}\s*(?:[-–—,/]\s*)?){15})",
+        txt,
+    )
+    if m_ord:
+        brutos = [int(x) for x in re.findall(r"\d{1,2}", m_ord.group(1))]
+        if len(brutos) == 15:
+            dezenas = brutos
+
+    if len(dezenas) != 15:
+        itens = re.findall(r"<li[^>]*>\s*(\d{1,2})\s*</li>", html)
+        vistos: List[int] = []
+        for it in itens:
+            v = int(it)
+            if 1 <= v <= 25 and v not in vistos:
+                vistos.append(v)
+        if len(vistos) >= 15:
+            dezenas = vistos[:15]
+
+    if len(dezenas) != 15:
+        raise RuntimeError("não consegui ler as 15 dezenas na página")
+
+    m_data = re.search(r"Sorteado[^0-9]{0,40}(\d{2}/\d{2}/\d{4})", txt)
+    data_txt = m_data.group(1) if m_data else ""
+
+    premios: Dict[int, float] = {}
+    for m in re.finditer(
+        r"(\d{1,2})\s*acertos\s+([\d.]+)\s+R\$\s*([\d.]+,\d{2})", txt
+    ):
+        ac = int(m.group(1))
+        if 11 <= ac <= 15:
+            premios[ac] = _to_float_brasil(m.group(3))
+
+    registro = {
+        "numero": int(esperado),
+        "data": data_txt,
+        "dezenas": sorted(dezenas),
+        "premios": premios,
+        "fonte": "",
+    }
+    _validar_registro(registro, esperado)
+    return registro
+
+
+def _buscar_portal_holanda(concurso: int) -> Dict[str, Any]:
+    url = f"{PORTAL_HOLANDA}/{int(concurso)}"
+    r = requests.get(url, headers=_headers(), timeout=TIMEOUT_SEGUNDOS)
+    if r.status_code == 404:
+        raise RuntimeError("404 (concurso ainda não publicado)")
+    r.raise_for_status()
+    return _parse_portal_holanda(r.text, int(concurso))
+
+
+def _sondar_portal(base: int, tentativas: int = 8) -> Optional[Dict[str, Any]]:
+    """
+    A partir de um número conhecido, avança enquanto as páginas existirem.
+    Devolve o concurso mais recente encontrado.
+    """
+    melhor: Optional[Dict[str, Any]] = None
+    falhas = 0
+
+    for i in range(tentativas):
+        n = base + i
+        try:
+            registro = _buscar_portal_holanda(n)
+            melhor = registro
+            falhas = 0
+        except Exception:
+            falhas += 1
+            if melhor is not None:
+                break
+            if falhas >= 3:
+                break
+
+    return melhor
+
+
+# --- Fontes em JSON ---
+def _get_json(url: str) -> Any:
+    r = requests.get(url, headers=_headers(), timeout=TIMEOUT_SEGUNDOS)
+    if r.status_code == 403:
+        raise RuntimeError("403 Forbidden (bloqueio de acesso automatizado)")
+    if r.status_code == 404:
+        raise RuntimeError("404 (não encontrado nesta fonte)")
+    r.raise_for_status()
+    return r.json()
+
+
+def _buscar_caixa(concurso: Optional[int]) -> Dict[str, Any]:
+    url = CAIXA_URL if concurso is None else f"{CAIXA_URL}/{concurso}"
+    registro = _normalizar_registro(_get_json(url))
+    _validar_registro(registro, concurso)
+    return registro
+
+
+def _buscar_guidi(concurso: Optional[int]) -> Dict[str, Any]:
+    alvo = concurso if concurso is not None else "ultimo"
+    registro = _normalizar_registro(_get_json(f"{GUIDI_URL}/{alvo}"))
+    _validar_registro(registro, concurso)
+    return registro
+
+
+def _buscar_deunobicho() -> Dict[str, Any]:
+    registro = _normalizar_registro(_get_json(DEUNOBICHO_URL))
+    _validar_registro(registro, None)
+    return registro
+
+
+def _buscar_espelho(concurso: Optional[int]) -> Dict[str, Any]:
+    alvo = concurso if concurso is not None else "_ultimo"
+    registro = _normalizar_registro(_get_json(f"{ESPELHO_BASE}/{alvo}.json"))
+    _validar_registro(registro, concurso)
+    return registro
+
+
+def _marca(registro: Dict[str, Any], rotulo: str) -> Dict[str, Any]:
+    registro["fonte"] = rotulo
+    return registro
+
+
+# --- Busca principal ---
+@st.cache_data(ttl=300)
 def _buscar_remoto(concurso: Optional[int]) -> Dict[str, Any]:
     erros: List[str] = []
 
-    for fonte_id, base, rotulo in FONTES:
-        url = _url_fonte(fonte_id, base, concurso)
+    # 1) Caixa oficial (funciona bem com IP no Brasil)
+    try:
+        return _marca(_buscar_caixa(concurso), "Caixa oficial")
+    except Exception as e:
+        erros.append(f"Caixa oficial: {e}")
+
+    # 2) API guidi (também só IP Brasil)
+    try:
+        return _marca(_buscar_guidi(concurso), "API guidi")
+    except Exception as e:
+        erros.append(f"API guidi: {e}")
+
+    # 3) Portal do Holanda (funciona de qualquer país e é atualizado no dia)
+    if concurso is not None:
         try:
-            r = requests.get(url, headers=_headers(), timeout=TIMEOUT_SEGUNDOS)
-
-            if r.status_code == 403:
-                raise RuntimeError("403 Forbidden (bloqueio de acesso automatizado)")
-            if r.status_code == 404:
-                raise RuntimeError("404 (concurso não encontrado nesta fonte)")
-            r.raise_for_status()
-
-            bruto = r.json()
-            if isinstance(bruto, dict) and bruto.get("error"):
-                raise RuntimeError(str(bruto.get("message") or bruto.get("error")))
-
-            registro = _normalizar_registro(bruto)
-            _validar_registro(registro, concurso)
-            registro["fonte"] = rotulo
-            return registro
-
+            return _marca(_buscar_portal_holanda(concurso), "Portal do Holanda")
         except Exception as e:
-            erros.append(f"{rotulo}: {e}")
-            continue
+            erros.append(f"Portal do Holanda: {e}")
+    else:
+        base: Optional[int] = None
+        for funcao_base in (_buscar_deunobicho, _buscar_espelho_livre):
+            try:
+                n = funcao_base()
+                if n:
+                    base = max(base or 0, n)
+            except Exception:
+                continue
+
+        if base is None:
+            base = 3800
+
+        registro = _sondar_portal(base)
+        if registro is not None:
+            return _marca(registro, "Portal do Holanda")
+        erros.append("Portal do Holanda: não localizei o concurso mais recente")
+
+    # 4) Espelho JSON no GitHub (pode estar atrasado)
+    try:
+        return _marca(_buscar_espelho(concurso), "Espelho JSON (pode estar atrasado)")
+    except Exception as e:
+        erros.append(f"Espelho JSON: {e}")
+
+    # 5) deunobicho (só serve para o último concurso)
+    if concurso is None:
+        try:
+            return _marca(_buscar_deunobicho(), "API deunobicho (pode estar atrasada)")
+        except Exception as e:
+            erros.append(f"API deunobicho: {e}")
 
     detalhes = " | ".join(erros) if erros else "nenhuma fonte configurada"
     raise RuntimeError("Nenhuma fonte de resultados respondeu. " + detalhes)
 
 
-def _max_concurso_espelho() -> Optional[int]:
-    """Até qual concurso o espelho JSON chega. Ajuda a explicar atrasos."""
+def _buscar_espelho_livre() -> Optional[int]:
+    """Número do último concurso disponível no espelho JSON."""
     try:
-        r = requests.get(f"{ESPELHO_BASE}/_ultimo.json", timeout=TIMEOUT_SEGUNDOS)
-        r.raise_for_status()
-        registro = _normalizar_registro(r.json())
+        registro = _buscar_espelho(None)
         return registro.get("numero")
     except Exception:
         return None
 
 
 def buscar_resultado(concurso: Optional[int], forcar_atualizacao: bool = False) -> Dict[str, Any]:
+    """
+    concurso=None busca o último resultado.
+    forcar_atualizacao=True ignora o cache.
+    """
     if forcar_atualizacao:
         _buscar_remoto.clear()
     return _buscar_remoto(concurso)
@@ -697,7 +834,7 @@ def exibir_conferencia_de_jogos(
 
             if avisar_premio_ausente and qtd >= 11 and premio == 0.0:
                 st.warning(
-                    "Não consegui ler o valor do prêmio dessa faixa no retorno da API (veio 0)."
+                    "Não consegui ler o valor do prêmio dessa faixa no retorno da fonte (veio 0)."
                 )
 
     return total_bloco
@@ -836,7 +973,7 @@ def calcular_frequencia_no_periodo(dt_ini: date, dt_fim: date) -> Tuple[Dict[int
             falhas_seguidas += 1
             if falhas_seguidas >= MAX_FALHAS_SEGUIDAS:
                 st.warning(
-                    "A busca foi interrompida após várias falhas seguidas na API. "
+                    "A busca foi interrompida após várias falhas seguidas na fonte. "
                     "Tente novamente mais tarde."
                 )
                 break
@@ -987,15 +1124,8 @@ with st.container(border=True):
                 render_conferencia(registro, usar_extras)
             except Exception as e:
                 st.error(f"Erro: {e}")
-                max_esp = _max_concurso_espelho()
-                if max_esp:
-                    st.warning(
-                        f"A fonte alternativa (espelho JSON) está no **concurso {max_esp}**. "
-                        "Se você pediu um concurso maior que esse, ela ainda não recebeu "
-                        "o resultado."
-                    )
                 st.info(
-                    "Para conferir agora, use o **modo manual** abaixo: "
+                    "Se todas as fontes falharem, use o **modo manual** abaixo: "
                     "cole as 15 dezenas e clique em conferir."
                 )
 
@@ -1018,7 +1148,7 @@ with st.container(border=True):
         texto_dezenas = st.text_area(
             "Dezenas sorteadas",
             value=st.session_state.get("manual_dezenas_prefill", ""),
-            placeholder="03 04 05 08 10 12 13 14 16 17 18 21 22 23 25",
+            placeholder="03 04 06 08 09 10 12 13 14 15 18 20 21 23 24",
             height=90,
             key="manual_dezenas",
         )
@@ -1140,7 +1270,7 @@ with st.expander("📅 Histórico", expanded=False):
                             falhas_seguidas += 1
                             if falhas_seguidas >= MAX_FALHAS_SEGUIDAS:
                                 st.warning(
-                                    "Busca interrompida após várias falhas seguidas na API."
+                                    "Busca interrompida após várias falhas seguidas na fonte."
                                 )
                                 break
                             continue
